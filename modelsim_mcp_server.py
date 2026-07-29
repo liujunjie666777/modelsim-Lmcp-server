@@ -39,6 +39,24 @@ logging.basicConfig(
 log = logging.getLogger("modelsim-Lmcp")
 
 # ---------------------------------------------------------------------------
+# Multi-version globals
+# ---------------------------------------------------------------------------
+_ALL_INSTALLATIONS: list[dict] = []
+_CURRENT_INSTALL_INDEX: int = 0
+
+
+def _apply_installation(install: dict) -> dict:
+    """Apply an installation configuration; returns a fresh config dict."""
+    return {
+        "available": True,
+        "bin_dir": install["bin_dir"],
+        "vsim": install["vsim"],
+        "tools": dict(install["tools"]),
+        "checked": list(install.get("checked", [])),
+    }
+
+
+# ---------------------------------------------------------------------------
 # Discovery
 # ---------------------------------------------------------------------------
 EXECUTABLE_NAMES = {
@@ -51,14 +69,15 @@ EXECUTABLE_NAMES = {
     "vdir": "vdir.exe",
     "vcat": "vcat.exe",
     "vmake": "vmake.exe",
-    "vish": "vish.exe",
+    "vish": "vish.exe",           # reserved: Tcl shell (not yet used by any tool)
     "verror": "verror.exe",
     "vcd2wlf": "vcd2wlf.exe",
     "wlf2vcd": "wlf2vcd.exe",
     "wlfcmp": "wlfcmp.exe",
     "wlfman": "wlfman.exe",
     "wlfrecover": "wlfrecover.exe",
-    "vgencomp": "vgencomp.exe",
+    "vencrypt": "vencrypt.exe",
+    "vgencomp": "vgencomp.exe",   # reserved: component generator (not yet used by any tool)
 }
 
 def _version_key(path: Path) -> tuple[int, ...]:
@@ -96,31 +115,38 @@ def _candidate_modelsim_bins() -> list[Path]:
     return bins
 
 def _discover_modelsim() -> dict:
-    """Find ModelSim executables and return configuration dict."""
+    """Discover all ModelSim installations and return the first (newest) config."""
+    global _ALL_INSTALLATIONS
     checked: list[str] = []
-    tools: dict[str, str] = {}
+    all_installs: list[dict] = []
 
     for bin_dir in _candidate_modelsim_bins():
         key = str(bin_dir).lower()
         if key in checked:
             continue
-        checked.append(str(bin_dir))
+        checked.append(key)
         vsim = bin_dir / EXECUTABLE_NAMES["vsim"]
         if not vsim.exists():
             continue
 
+        tools: dict[str, str] = {}
         for tool_name, exe_name in EXECUTABLE_NAMES.items():
             exe_path = bin_dir / exe_name
             if exe_path.exists():
                 tools[tool_name] = str(exe_path)
 
-        return {
+        all_installs.append({
             "available": True,
             "bin_dir": str(bin_dir),
             "vsim": str(vsim),
             "tools": tools,
-            "checked": checked,
-        }
+            "checked": list(checked),
+        })
+
+    _ALL_INSTALLATIONS = all_installs
+
+    if all_installs:
+        return all_installs[0]
 
     return {
         "available": False,
@@ -133,6 +159,13 @@ def _discover_modelsim() -> dict:
 # Helpers
 # ---------------------------------------------------------------------------
 MODELSIM_CFG = _discover_modelsim()
+
+def discover_all_modelsim() -> list[dict]:
+    """Return all discovered ModelSim installations sorted by version (newest first)."""
+    global _ALL_INSTALLATIONS
+    if not _ALL_INSTALLATIONS:
+        _discover_modelsim()
+    return list(_ALL_INSTALLATIONS)
 
 def _tool(tool_name: str) -> str:
     path = MODELSIM_CFG["tools"].get(tool_name, "")
@@ -181,7 +214,7 @@ def _write_do_and_run(do_content: str, cwd: str, gui: bool = False, timeout: int
     
     vsim = MODELSIM_CFG["tools"]["vsim"]
     if gui:
-        cmd = f'"{vsim}" -do "do {do_path.name}; quit -f"'
+        cmd = f'"{vsim}" -do "do {do_path.name}"'
     else:
         cmd = f'"{vsim}" -c -do "do {do_path.name}; quit -f"'
     
@@ -199,6 +232,9 @@ def _write_do_and_run(do_content: str, cwd: str, gui: bool = False, timeout: int
         return {"returncode": -1, "stdout": "", "stderr": f"Timeout after {timeout}s", "do_file": str(do_path), "success": False}
     except Exception as e:
         return {"returncode": -1, "stdout": "", "stderr": str(e), "do_file": str(do_path), "success": False}
+    finally:
+        if do_path.exists():
+            do_path.unlink()
 
 def _safe_path(path_str: str) -> Path:
     return Path(path_str).resolve()
@@ -206,6 +242,17 @@ def _safe_path(path_str: str) -> Path:
 def _fwd(path: str) -> str:
     """Convert a Windows path to use forward slashes (safe for Tcl DO files)."""
     return path.replace("\\", "/")
+
+def j(obj: Any) -> str:
+    """JSON-encode an object with consistent formatting."""
+    return json.dumps(obj, ensure_ascii=False, indent=2)
+
+def _needs_sv(files_str: str) -> bool:
+    """Check if any file in the space-separated list has .sv extension."""
+    for f in files_str.split():
+        if Path(f).suffix.lower() == ".sv":
+            return True
+    return False
 
 # ---------------------------------------------------------------------------
 # FastMCP Server
@@ -227,7 +274,7 @@ def discover_modelsim() -> str:
         vsim = cfg["tools"]["vsim"]
         ver = _run(f'"{vsim}" -version')
         cfg["version"] = ver.get("stdout", "") if ver["success"] else "unknown"
-    return json.dumps(cfg, indent=2, ensure_ascii=False)
+    return j(cfg)
 
 @mcp.tool()
 def check_modelsim_license() -> str:
@@ -235,13 +282,22 @@ def check_modelsim_license() -> str:
     检查 ModelSim 许可证是否可用。"""
     vsim = _tool("vsim")
     r = _run(f'{vsim} -c -do "quit -f"', timeout=30)
-    if r["success"]:
-        return "License OK — vsim started and exited cleanly."
-    # check for license error patterns
-    combined = r["stdout"] + r["stderr"]
-    if "unable to checkout" in combined.lower() or "license" in combined.lower():
-        return f"License issue detected:\n{combined}"
-    return f"vsim check result:\nrc={r['returncode']}\n{combined}"
+    combined = (r["stdout"] + "\n" + r["stderr"]).lower()
+    # Scan for license-related keywords in output to verify
+    license_error_patterns = [
+        "unable to checkout",
+        "license check failed",
+        "no such feature exists",
+        "license server",
+        "cannot find license",
+        "licensing error",
+    ]
+    has_license_error = any(pat in combined for pat in license_error_patterns)
+    if r["success"] and not has_license_error:
+        return j({"status": "ok", "message": "License OK — vsim started and exited cleanly."})
+    if has_license_error:
+        return j({"status": "issue", "message": "License issue detected", "stdout": r["stdout"], "stderr": r["stderr"]})
+    return j({"status": "unknown", "message": f"vsim returned rc={r['returncode']}", "stdout": r["stdout"], "stderr": r["stderr"]})
 
 @mcp.tool()
 def get_modelsim_version() -> str:
@@ -249,7 +305,43 @@ def get_modelsim_version() -> str:
     获取 ModelSim 版本信息。"""
     vsim = _tool("vsim")
     r = _run(f'{vsim} -version')
-    return r["stdout"] if r["success"] else r["stderr"]
+    return j({"result": r["stdout"] if r["success"] else r["stderr"]})
+
+@mcp.tool()
+def list_modelsim_installations() -> str:
+    """List all discovered ModelSim installations on this machine.
+    列出本机所有已发现的 ModelSim 安装。"""
+    global _ALL_INSTALLATIONS, _CURRENT_INSTALL_INDEX
+    if not _ALL_INSTALLATIONS:
+        _discover_modelsim()
+    items = []
+    for i, inst in enumerate(_ALL_INSTALLATIONS):
+        marker = " <- CURRENT" if i == _CURRENT_INSTALL_INDEX else ""
+        items.append(f"{i}: {inst['bin_dir']}{marker}")
+    return j({
+        "installations": items,
+        "current_index": _CURRENT_INSTALL_INDEX,
+        "total": len(_ALL_INSTALLATIONS),
+    })
+
+@mcp.tool()
+def switch_modelsim_installation(index: int) -> str:
+    """Switch to a different discovered ModelSim installation by index.
+    切换到指定索引的 ModelSim 安装。
+
+    Args:
+        index: 0-based index from list_modelsim_installations()
+    """
+    global MODELSIM_CFG, _CURRENT_INSTALL_INDEX, _ALL_INSTALLATIONS
+    if index < 0 or index >= len(_ALL_INSTALLATIONS):
+        return j({"error": f"无效索引 {index}。有效范围: 0-{len(_ALL_INSTALLATIONS) - 1}"})
+    _CURRENT_INSTALL_INDEX = index
+    MODELSIM_CFG = _ALL_INSTALLATIONS[index]
+    return j({
+        "switched_to": index,
+        "bin_dir": MODELSIM_CFG["bin_dir"],
+        "tools_count": len(MODELSIM_CFG["tools"]),
+    })
 
 # =====================================================
 # Section 2: Library Management
@@ -263,8 +355,8 @@ def create_library(lib_name: str = "work", cwd: str = ".") -> str:
     p.mkdir(parents=True, exist_ok=True)
     r = _run(f'{_tool("vlib")} {lib_name}', cwd=str(p))
     if r["success"]:
-        return f"Library '{lib_name}' created at {p}"
-    return f"Error creating library '{lib_name}': {r['stderr']}"
+        return j({"result": f"Library '{lib_name}' created at {p}"})
+    return j({"error": f"Error creating library '{lib_name}': {r['stderr']}"})
 
 @mcp.tool()
 def delete_library(lib_name: str = "work", cwd: str = ".") -> str:
@@ -273,8 +365,8 @@ def delete_library(lib_name: str = "work", cwd: str = ".") -> str:
     p = _safe_path(cwd)
     r = _run(f'{_tool("vdel")} -lib {lib_name} -all', cwd=str(p))
     if r["success"]:
-        return f"Library '{lib_name}' deleted from {p}"
-    return f"Error deleting library '{lib_name}': {r['stderr']}"
+        return j({"result": f"Library '{lib_name}' deleted from {p}"})
+    return j({"error": f"Error deleting library '{lib_name}': {r['stderr']}"})
 
 @mcp.tool()
 def map_library(logical_name: str = "work", physical_path: Optional[str] = None, cwd: str = ".") -> str:
@@ -287,22 +379,22 @@ def map_library(logical_name: str = "work", physical_path: Optional[str] = None,
         phys = logical_name
     r = _run(f'{_tool("vmap")} {logical_name} {phys}', cwd=str(p))
     if r["success"]:
-        return f"Mapped '{logical_name}' → '{phys}'"
-    return f"Error mapping library: {r['stderr']}"
+        return j({"result": f"Mapped '{logical_name}' → '{phys}'"})
+    return j({"error": f"Error mapping library: {r['stderr']}"})
 
 @mcp.tool()
 def list_libraries(cwd: str = ".") -> str:
     """List all mapped libraries (vmap without arguments).
     列出所有已映射的库。"""
     r = _run(_tool("vmap"), cwd=str(_safe_path(cwd)))
-    return r["stdout"] if r["success"] else f"Error: {r['stderr']}"
+    return j({"result": r["stdout"] if r["success"] else f"Error: {r['stderr']}"})
 
 @mcp.tool()
 def list_design_units(lib_name: str = "work", cwd: str = ".") -> str:
     """List compiled design units in a library (vdir).
     列出库中已编译的设计单元。"""
     r = _run(f'{_tool("vdir")} -lib {lib_name}', cwd=str(_safe_path(cwd)))
-    return r["stdout"] if r["success"] else f"Error: {r['stderr']}"
+    return j({"result": r["stdout"] if r["success"] else f"Error: {r['stderr']}"})
 
 # =====================================================
 # Section 3: Compilation
@@ -332,7 +424,7 @@ def compile_verilog(
     if errors:
         result += "\n\n--- ERRORS ---\n" + "\n".join(errors)
     result += f"\n\nCompilation {'PASSED' if r['success'] else 'FAILED'}"
-    return result
+    return j({"result": result})
 
 @mcp.tool()
 def compile_vhdl(
@@ -350,7 +442,7 @@ def compile_vhdl(
     if errors:
         result += "\n\n--- ERRORS ---\n" + "\n".join(errors)
     result += f"\n\nCompilation {'PASSED' if r['success'] else 'FAILED'}"
-    return result
+    return j({"result": result})
 
 @mcp.tool()
 def compile_project(
@@ -412,7 +504,7 @@ def compile_project(
                 status = "OK" if r["success"] else f"FAILED\n{r['stderr'][:500]}"
                 results.append(f"[vlog TB] {len(files)} {ext} files → {status}")
 
-    return "\n".join(results)
+    return j({"result": "\n".join(results)})
 
 # =====================================================
 # Section 4: Simulation
@@ -466,14 +558,14 @@ def start_simulation(
     try:
         r = subprocess.run(cmd, cwd=str(p), shell=True, capture_output=True,
                           text=True, timeout=60)
-        return (
+        return j({"result": (
             f"Simulation started for '{top_module}' in '{lib_name}'.\n"
             f"Mode: {'GUI' if gui else 'Headless'}\n"
             f"Return code: {r.returncode}\n"
             f"\n{r.stdout[:2000]}"
-        )
+        )})
     except Exception as e:
-        return f"Error starting simulation: {e}"
+        return j({"error": f"Error starting simulation: {e}"})
 
 @mcp.tool()
 def run_simulation(
@@ -531,8 +623,8 @@ def run_simulation(
 
     # Compile
     cov_flag = f" -cover {coverage}" if coverage else ""
-    sv_flag_rtl = "-sv" if ".sv" in rtl_files else ""
-    sv_flag_tb = "-sv" if ".sv" in tb_files else ""
+    sv_flag_rtl = "-sv" if _needs_sv(rtl_files) else ""
+    sv_flag_tb = "-sv" if _needs_sv(tb_files) else ""
     lines.append(f"vlog{cov_flag} {sv_flag_rtl} {_fwd(rtl_files)}")
     lines.append(f"vlog{cov_flag} {sv_flag_tb} {_fwd(tb_files)}")
     
@@ -566,7 +658,7 @@ def run_simulation(
         f"Top: {top_module} | Run: {run_time} | "
         f"{'PASSED' if result['success'] else 'FAILED (or $stop)'}"
     )
-    return json.dumps(result, indent=2, ensure_ascii=False)
+    return j(result)
 
 @mcp.tool()
 def simulation_flow_advanced(
@@ -615,8 +707,8 @@ def simulation_flow_advanced(
     lines.append("vmap work work")
 
     cov_flag = f" -cover {coverage}" if coverage else ""
-    sv_rtl = "-sv" if ".sv" in rtl_files else ""
-    sv_tb = "-sv" if ".sv" in tb_files else ""
+    sv_rtl = "-sv" if _needs_sv(rtl_files) else ""
+    sv_tb = "-sv" if _needs_sv(tb_files) else ""
 
     lines.append(f"vlog{cov_flag} {sv_rtl} {_fwd(rtl_files)}")
     lines.append(f"vlog{cov_flag} {sv_tb} {_fwd(tb_files)}")
@@ -663,7 +755,7 @@ def simulation_flow_advanced(
     do_content = "\n".join(lines)
     result = _write_do_and_run(do_content, str(p), timeout=600)
     result["summary"] = f"Top: {top_module} | Run: {run_time} | {'OK' if result['success'] else 'DONE ($stop)'}"
-    return json.dumps(result, indent=2, ensure_ascii=False)
+    return j(result)
 
 @mcp.tool()
 def restart_simulation(
@@ -695,19 +787,21 @@ def save_wave_format(filename: str = "wave.do", cwd: str = ".") -> str:
     do_content = f"write format wave {filename}\necho 'Wave format saved.'\n"
     result = _write_do_and_run(do_content, str(p))
     if result["success"]:
-        return f"Waveform layout saved to {p / filename}"
-    return f"Error: {result['stderr']}"
+        return j({"result": f"Waveform layout saved to {p / filename}"})
+    return j({"error": f"Error: {result['stderr']}"})
 
 @mcp.tool()
 def load_wave_format(wave_do: str, cwd: str = ".") -> str:
     """Load a saved waveform layout (.do file).
     加载已保存的波形布局文件。"""
-    p = _safe_path(wave_do)
-    if not p.exists():
-        return f"Error: file not found: {wave_do}"
-    do_content = f"do {p}\necho 'Wave format loaded.'\n"
-    result = _write_do_and_run(do_content, str(p.parent))
-    return result["stdout"] if result["success"] else result["stderr"]
+    wp = _safe_path(wave_do)
+    if not wp.exists():
+        return j({"error": f"Error: file not found: {wave_do}"})
+    # Use cwd if explicitly provided, otherwise fall back to wave file's parent
+    work_dir = wp.parent if cwd == "." else _safe_path(cwd)
+    do_content = f"do {wp}\necho 'Wave format loaded.'\n"
+    result = _write_do_and_run(do_content, str(work_dir))
+    return j({"result": result["stdout"] if result["success"] else result["stderr"]})
 
 @mcp.tool()
 def export_wave_image(
@@ -728,7 +822,7 @@ def export_wave_image(
     p = _safe_path(cwd)
     wlf = p / "vsim.wlf"
     if not wlf.exists():
-        return "Error: No vsim.wlf found. Run a simulation first."
+        return j({"error": "No vsim.wlf found. Run a simulation first."})
 
     range_cmd = f"\nwave zoom range {time_range}" if time_range else ""
     do_content = textwrap.dedent(f"""\
@@ -740,8 +834,8 @@ def export_wave_image(
     """)
     result = _write_do_and_run(do_content, str(p))
     if result["success"]:
-        return f"Waveform image saved to {p / filename}"
-    return f"Error: {result['stderr']}"
+        return j({"result": f"Waveform image saved to {p / filename}"})
+    return j({"error": f"Error: {result['stderr']}"})
 
 @mcp.tool()
 def compare_waveforms(
@@ -766,9 +860,9 @@ def compare_waveforms(
     test = _safe_path(test_wlf)
     
     if not gold.exists():
-        return f"Error: Golden WLF not found: {golden_wlf}"
+        return j({"error": f"Golden WLF not found: {golden_wlf}"})
     if not test.exists():
-        return f"Error: Test WLF not found: {test_wlf}"
+        return j({"error": f"Test WLF not found: {test_wlf}"})
 
     tol_flag = f"-tolerance {tolerance}" if tolerance else ""
     r = _run(f'{_tool("wlfcmp")} {tol_flag} "{gold}" "{test}"', cwd=str(p))
@@ -781,13 +875,13 @@ def convert_wlf_to_vcd(wlf_file: str, vcd_file: str = "", cwd: str = ".") -> str
     p = _safe_path(cwd)
     wlf = _safe_path(wlf_file)
     if not wlf.exists():
-        return f"Error: WLF not found: {wlf_file}"
+        return j({"error": f"WLF not found: {wlf_file}"})
     if not vcd_file:
         vcd_file = wlf.stem + ".vcd"
     r = _run(f'{_tool("wlf2vcd")} "{wlf}" -o "{vcd_file}"', cwd=str(p))
     if r["success"]:
-        return f"Converted to {vcd_file}"
-    return f"Error: {r['stderr']}"
+        return j({"result": f"Converted to {vcd_file}"})
+    return j({"error": r['stderr']})
 
 @mcp.tool()
 def convert_vcd_to_wlf(vcd_file: str, wlf_file: str = "", cwd: str = ".") -> str:
@@ -796,13 +890,13 @@ def convert_vcd_to_wlf(vcd_file: str, wlf_file: str = "", cwd: str = ".") -> str
     p = _safe_path(cwd)
     vcd = _safe_path(vcd_file)
     if not vcd.exists():
-        return f"Error: VCD not found: {vcd_file}"
+        return j({"error": f"VCD not found: {vcd_file}"})
     if not wlf_file:
         wlf_file = vcd.stem + ".wlf"
     r = _run(f'{_tool("vcd2wlf")} "{vcd}" "{wlf_file}"', cwd=str(p))
     if r["success"]:
-        return f"Converted to {wlf_file}"
-    return f"Error: {r['stderr']}"
+        return j({"result": f"Converted to {wlf_file}"})
+    return j({"error": r['stderr']})
 
 @mcp.tool()
 def view_waveform(wlf_file: str = "vsim.wlf", cwd: str = ".") -> str:
@@ -812,15 +906,15 @@ def view_waveform(wlf_file: str = "vsim.wlf", cwd: str = ".") -> str:
     p = _safe_path(cwd)
     wlf = _safe_path(wlf_file) if Path(wlf_file).is_absolute() else p / wlf_file
     if not wlf.exists():
-        return f"Error: WLF not found: {wlf}"
+        return j({"error": f"WLF not found: {wlf}"})
     
     vsim = MODELSIM_CFG["tools"]["vsim"]
     cmd = f'"{vsim}" -view "{wlf}"'
     try:
         subprocess.Popen(cmd, cwd=str(p), shell=True)
-        return f"Launched ModelSim viewing {wlf}"
+        return j({"result": f"Launched ModelSim viewing {wlf}"})
     except Exception as e:
-        return f"Error launching ModelSim: {e}"
+        return j({"error": f"Error launching ModelSim: {e}"})
 
 # =====================================================
 # Section 6: Signal Operations
@@ -1013,7 +1107,7 @@ def run_coverage_simulation(
         "report_file": str(report_path),
         "report_preview": report_text,
     }
-    return json.dumps(output, indent=2, ensure_ascii=False)
+    return j(output)
 
 @mcp.tool()
 def merge_coverage(
@@ -1030,8 +1124,8 @@ def merge_coverage(
     """)
     result = _write_do_and_run(do_content, str(p))
     if result["success"]:
-        return f"Coverage merged into {p / output_ucdb}"
-    return f"Error: {result['stderr']}"
+        return j({"result": f"Coverage merged into {p / output_ucdb}"})
+    return j({"error": result['stderr']})
 
 @mcp.tool()
 def coverage_exclude(
@@ -1133,7 +1227,7 @@ def generate_do_file(
 
     do_path = p / "run.do"
     do_path.write_text(content, encoding="utf-8")
-    return f"DO file written to {do_path} ({len(content)} bytes)"
+    return j({"result": f"DO file written to {do_path} ({len(content)} bytes)"})
 
 @mcp.tool()
 def generate_batch_script(
@@ -1179,7 +1273,7 @@ def generate_batch_script(
 
     bat_path = p / "run.bat"
     bat_path.write_text(content, encoding="utf-8")
-    return f"Batch file: {bat_path}\nDouble-click to run simulation."
+    return j({"result": f"Batch file: {bat_path}\nDouble-click to run simulation."})
 
 @mcp.tool()
 def execute_do_file(do_file: str, cwd: str = ".", gui: bool = False, log_file: str = "") -> str:
@@ -1195,7 +1289,7 @@ def execute_do_file(do_file: str, cwd: str = ".", gui: bool = False, log_file: s
     p = _safe_path(cwd)
     do = _safe_path(do_file)
     if not do.exists():
-        return f"Error: DO file not found: {do_file}"
+        return j({"error": f"DO file not found: {do_file}"})
 
     vsim = MODELSIM_CFG["tools"]["vsim"]
     gui_flag = "" if gui else " -c"
@@ -1204,7 +1298,7 @@ def execute_do_file(do_file: str, cwd: str = ".", gui: bool = False, log_file: s
     
     r = _run(cmd, cwd=str(p), timeout=600)
     result = r["stdout"] if r["success"] else r["stderr"]
-    return f"DO file executed: {do_file}\n\n{result[:3000]}"
+    return j({"result": f"DO file executed: {do_file}\n\n{result[:3000]}"})
 
 # =====================================================
 # Section 9: SVA Assertions
@@ -1265,7 +1359,7 @@ def run_assertion_simulation(
         "stdout": result["stdout"][:2000],
         "assertions": assertion_info.strip()[:1000] or "No assertion messages found",
     }
-    return json.dumps(output, indent=2, ensure_ascii=False)
+    return j(output)
 
 # =====================================================
 # Section 10: Simulation Libraries
@@ -1294,7 +1388,7 @@ def compile_simulation_library(
     qroot = _safe_path(quartus_root)
     sim_lib = qroot / "eda" / "sim_lib"
     if not sim_lib.exists():
-        return f"Error: Quartus sim_lib not found at {sim_lib}"
+        return j({"error": f"Quartus sim_lib not found at {sim_lib}"})
 
     family_lower = device_family.lower()
     # Map family to atoms file
@@ -1343,7 +1437,7 @@ def compile_simulation_library(
     for lib_name, _ in lib_names:
         results.append(f"    {lib_name} = {p / lib_name}")
 
-    return "\n".join(results)
+    return j({"result": "\n".join(results)})
 
 # =====================================================
 # Section 11: Utility Tools
@@ -1354,7 +1448,7 @@ def check_error(error_code: str) -> str:
     """Look up a ModelSim error code description (verror).
     查询 ModelSim 错误代码含义。"""
     r = _run(f'{_tool("verror")} {error_code}')
-    return r["stdout"] if r["success"] else r["stderr"]
+    return j({"result": r["stdout"] if r["success"] else r["stderr"]})
 
 @mcp.tool()
 def view_source_file(file_path: str, cwd: str = ".") -> str:
@@ -1362,9 +1456,9 @@ def view_source_file(file_path: str, cwd: str = ".") -> str:
     使用 vcat 显示源代码文件并带行号。"""
     p = _safe_path(file_path)
     if not p.exists():
-        return f"Error: file not found: {file_path}"
+        return j({"error": f"file not found: {file_path}"})
     r = _run(f'{_tool("vcat")} "{p}"')
-    return r["stdout"] if r["success"] else r["stderr"]
+    return j({"result": r["stdout"] if r["success"] else r["stderr"]})
 
 @mcp.tool()
 def view_wlf_info(wlf_file: str = "vsim.wlf", cwd: str = ".") -> str:
@@ -1373,9 +1467,9 @@ def view_wlf_info(wlf_file: str = "vsim.wlf", cwd: str = ".") -> str:
     p = _safe_path(cwd)
     wlf = _safe_path(wlf_file) if Path(wlf_file).is_absolute() else p / wlf_file
     if not wlf.exists():
-        return f"Error: WLF not found: {wlf_file}"
+        return j({"error": f"WLF not found: {wlf_file}"})
     r = _run(f'{_tool("wlfman")} info "{wlf}"')
-    return r["stdout"] if r["success"] else r["stderr"]
+    return j({"result": r["stdout"] if r["success"] else r["stderr"]})
 
 @mcp.tool()
 def recover_wlf(corrupted_wlf: str, output_wlf: str = "recovered.wlf", cwd: str = ".") -> str:
@@ -1384,11 +1478,11 @@ def recover_wlf(corrupted_wlf: str, output_wlf: str = "recovered.wlf", cwd: str 
     p = _safe_path(cwd)
     wlf = _safe_path(corrupted_wlf)
     if not wlf.exists():
-        return f"Error: file not found: {corrupted_wlf}"
+        return j({"error": f"file not found: {corrupted_wlf}"})
     r = _run(f'{_tool("wlfrecover")} "{wlf}" -o "{output_wlf}"', cwd=str(p))
     if r["success"]:
-        return f"Recovered WLF saved to {p / output_wlf}"
-    return f"Error: {r['stderr']}"
+        return j({"result": f"Recovered WLF saved to {p / output_wlf}"})
+    return j({"error": r['stderr']})
 
 @mcp.tool()
 def create_makefile(
@@ -1402,8 +1496,8 @@ def create_makefile(
     p.mkdir(parents=True, exist_ok=True)
     r = _run(f'{_tool("vmake")} -work work > Makefile', cwd=str(p))
     if r["success"]:
-        return f"Makefile created in {p}"
-    return f"Error: {r['stderr']}"
+        return j({"result": f"Makefile created in {p}"})
+    return j({"error": r['stderr']})
 
 @mcp.tool()
 def wlf_to_log(
@@ -1418,7 +1512,7 @@ def wlf_to_log(
     p = _safe_path(cwd)
     wlf = _safe_path(wlf_file) if Path(wlf_file).is_absolute() else p / wlf_file
     if not wlf.exists():
-        return f"Error: WLF not found: {wlf_file}"
+        return j({"error": f"WLF not found: {wlf_file}"})
     
     time_flags = ""
     if start_time:
@@ -1427,15 +1521,18 @@ def wlf_to_log(
         time_flags += f" -end {end_time}"
     
     # wlf2log doesn't exist in this version; use wlf2vcd then parse
-    r = _run(f'{_tool("wlf2vcd")} "{wlf}" -o temp_converted.vcd', cwd=str(p))
-    if r["success"]:
-        vcd_path = p / "temp_converted.vcd"
-        if vcd_path.exists():
+    vcd_path = p / "temp_converted.vcd"
+    try:
+        r = _run(f'{_tool("wlf2vcd")} "{wlf}" -o temp_converted.vcd', cwd=str(p))
+        if r["success"] and vcd_path.exists():
             content = vcd_path.read_text(encoding="utf-8", errors="replace")[:10000]
             out_path = p / output_file
             out_path.write_text(content, encoding="utf-8")
-            return f"Log written to {out_path} ({len(content)} chars)"
-    return f"Error: {r['stderr']}"
+            return j({"result": f"Log written to {out_path} ({len(content)} chars)"})
+        return j({"error": r['stderr']})
+    finally:
+        if vcd_path.exists():
+            vcd_path.unlink()
 
 @mcp.tool()
 def encrypt_verilog(
@@ -1453,8 +1550,8 @@ def encrypt_verilog(
         output_file = inp.stem + "_encrypted" + inp.suffix
     r = _run(f'{_tool("vencrypt")} "{inp}" "{output_file}"', cwd=str(p))
     if r["success"]:
-        return f"Encrypted to {output_file}"
-    return f"Error: {r['stderr']}"
+        return j({"result": f"Encrypted to {output_file}"})
+    return j({"error": r['stderr']})
 
 # =====================================================
 # Section 12: Memory & Data Inspection
@@ -1656,13 +1753,13 @@ def quick_verilog_sim(
     """)
 
     result = _write_do_and_run(do_content, str(p), timeout=300)
-    return json.dumps({
+    return j({
         "top": top_name,
         "run": run_ns,
         "rc": result["returncode"],
         "output": result["stdout"][:2000],
         "errors": result["stderr"][:1000] if not result["success"] else "",
-    }, indent=2, ensure_ascii=False)
+    })
 
 # =====================================================
 # 15. Gate-Level Timing Simulation (SDF back-annotation)
@@ -1720,7 +1817,7 @@ def run_gate_level_simulation(
         """)
 
     result = _write_do_and_run(do_content, str(p), timeout=600)
-    return json.dumps({
+    return j({
         "simulation_type": "gate_level (SDF back-annotated)",
         "netlist": netlist,
         "sdf_file": sdf_file,
@@ -1730,7 +1827,7 @@ def run_gate_level_simulation(
         "errors": result["stderr"][:1500] if not result["success"] else "",
         "timing_checks": ("SDF back-annotation active. Setup/hold/clock-to-out "
                           "checks should be visible in the transcript."),
-    }, indent=2, ensure_ascii=False)
+    })
 
 
 @mcp.tool()
@@ -1799,7 +1896,7 @@ def run_full_timing_simulation_flow(
         """)
 
     result = _write_do_and_run(do_content, str(p), timeout=600)
-    return json.dumps({
+    return j({
         "flow": "full_gate_level",
         "device_libs_found": len(lib_files),
         "device_lib_dir": device_lib_dir,
@@ -1809,7 +1906,7 @@ def run_full_timing_simulation_flow(
         "rc": result["returncode"],
         "output": result["stdout"][:3000],
         "errors": result["stderr"][:1500] if not result["success"] else "",
-    }, indent=2, ensure_ascii=False)
+    })
 
 
 # =====================================================
@@ -1851,8 +1948,8 @@ def run_parallel_simulation(
 
     cov_flag = f" -cover {coverage}" if coverage else ""
     cov_sim = " -coverage" if coverage else ""
-    sv_rtl = "-sv" if ".sv" in rtl_files else ""
-    sv_tb = "-sv" if ".sv" in tb_files else ""
+    sv_rtl = "-sv" if _needs_sv(rtl_files) else ""
+    sv_tb = "-sv" if _needs_sv(tb_files) else ""
 
     do_content = textwrap.dedent(f"""\
         if {{[file exists work]}} {{ vdel -lib work -all }}
@@ -1867,14 +1964,14 @@ def run_parallel_simulation(
         """)
 
     result = _write_do_and_run(do_content, str(p), timeout=600)
-    return json.dumps({
+    return j({
         "top": top_module,
         "num_cores": num_cores,
         "optimize_mode": optimize_mode,
         "rc": result["returncode"],
         "output": result["stdout"][:2000],
         "errors": result["stderr"][:1000] if not result["success"] else "",
-    }, indent=2, ensure_ascii=False)
+    })
 
 
 # =====================================================
@@ -1915,8 +2012,8 @@ def add_conditional_breakpoint(
         "quit": "quit -f",
     }
     action_cmd = action_map.get(break_action, break_action)
-    sv_rtl = "-sv" if ".sv" in rtl_files else ""
-    sv_tb = "-sv" if ".sv" in tb_files else ""
+    sv_rtl = "-sv" if _needs_sv(rtl_files) else ""
+    sv_tb = "-sv" if _needs_sv(tb_files) else ""
 
     do_content = textwrap.dedent(f"""\
         if {{[file exists work]}} {{ vdel -lib work -all }}
@@ -1933,13 +2030,13 @@ def add_conditional_breakpoint(
         """)
 
     result = _write_do_and_run(do_content, str(p), timeout=300)
-    return json.dumps({
+    return j({
         "condition": condition,
         "action": break_action,
         "rc": result["returncode"],
         "output": result["stdout"][:2000],
         "errors": result["stderr"][:1000] if not result["success"] else "",
-    }, indent=2, ensure_ascii=False)
+    })
 
 
 @mcp.tool()
@@ -1966,8 +2063,8 @@ def add_watchpoint(
     p = _safe_path(cwd)
     p.mkdir(parents=True, exist_ok=True)
 
-    sv_rtl = "-sv" if ".sv" in rtl_files else ""
-    sv_tb = "-sv" if ".sv" in tb_files else ""
+    sv_rtl = "-sv" if _needs_sv(rtl_files) else ""
+    sv_tb = "-sv" if _needs_sv(tb_files) else ""
 
     if trigger_value:
         condition = f"{signal_path} == {trigger_value}"
@@ -1990,13 +2087,13 @@ def add_watchpoint(
         """)
 
     result = _write_do_and_run(do_content, str(p), timeout=300)
-    return json.dumps({
+    return j({
         "signal": signal_path,
         "trigger_value": trigger_value or "any_change",
         "rc": result["returncode"],
         "output": result["stdout"][:2000],
         "errors": result["stderr"][:1000] if not result["success"] else "",
-    }, indent=2, ensure_ascii=False)
+    })
 
 
 # =====================================================
@@ -2043,7 +2140,7 @@ def run_uvm_simulation(
                 uvm_home = str(candidate)
                 break
 
-    sv_rtl = "-sv" if ".sv" in rtl_files else ""
+    sv_rtl = "-sv" if _needs_sv(rtl_files) else ""
 
     if uvm_home:
         uvm_src = f"{_fwd(uvm_home)}/src/uvm_pkg.sv"
@@ -2070,14 +2167,14 @@ def run_uvm_simulation(
         """)
 
     result = _write_do_and_run(do_content, str(p), timeout=1200)
-    return json.dumps({
+    return j({
         "uvm_test": uvm_test,
         "verbosity": uvm_verbosity,
         "uvm_home": uvm_home or "built-in",
         "rc": result["returncode"],
         "output": result["stdout"][:3000],
         "errors": result["stderr"][:1500] if not result["success"] else "",
-    }, indent=2, ensure_ascii=False)
+    })
 
 
 # =====================================================
@@ -2111,8 +2208,8 @@ def run_regression_test(
     new_wlf = p / "regression_output.wlf"
     log_file = p / "wlfcmp_report.txt"
 
-    sv_rtl = "-sv" if ".sv" in rtl_files else ""
-    sv_tb = "-sv" if ".sv" in tb_files else ""
+    sv_rtl = "-sv" if _needs_sv(rtl_files) else ""
+    sv_tb = "-sv" if _needs_sv(tb_files) else ""
 
     do_content = textwrap.dedent(f"""\
         if {{[file exists work]}} {{ vdel -lib work -all }}
@@ -2127,17 +2224,17 @@ def run_regression_test(
 
     result = _write_do_and_run(do_content, str(p), timeout=300)
     if result["returncode"] != 0:
-        return json.dumps({
+        return j({
             "error": "Simulation failed",
             "rc": result["returncode"],
             "output": result["stdout"][:1000],
             "stderr": result["stderr"][:1000],
-        }, indent=2, ensure_ascii=False)
+        })
 
     # Run wlfcmp
     wlfcmp_exe = MODELSIM_CFG["tools"].get("wlfcmp")
     if not wlfcmp_exe:
-        return json.dumps({"error": "wlfcmp not found. Cannot compare waveforms."})
+        return j({"error": "wlfcmp not found. Cannot compare waveforms."})
 
     tol_flag = f"-tol {tolerance}" if tolerance != "0" else ""
     ref_path = _fwd(reference_wlf)
@@ -2164,14 +2261,14 @@ def run_regression_test(
     else:
         mismatch = None
 
-    return json.dumps({
+    return j({
         "regression_result": "PASS" if not mismatch else "FAIL",
         "reference": reference_wlf,
         "current": str(new_wlf),
         "mismatch_detected": mismatch,
         "wlfcmp_output": diff_info[:2000],
         "sim_rc": result["returncode"],
-    }, indent=2, ensure_ascii=False)
+    })
 
 
 @mcp.tool()
@@ -2191,19 +2288,19 @@ def save_wlf_checkpoint(
     """
     src = Path(wlf_file)
     if not src.exists():
-        return json.dumps({"error": f"WLF not found: {wlf_file}"})
+        return j({"error": f"WLF not found: {wlf_file}"})
 
     checkpoint_dir = Path(cwd) / ".modelsim_checkpoints"
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
     dest = checkpoint_dir / f"{checkpoint_name}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.wlf"
     shutil.copy2(src, dest)
 
-    return json.dumps({
+    return j({
         "checkpoint": str(dest),
         "name": checkpoint_name,
         "size_bytes": dest.stat().st_size,
         "source": str(src),
-    }, indent=2, ensure_ascii=False)
+    })
 
 
 # =====================================================
@@ -2233,7 +2330,7 @@ def generate_coverage_report(
 
     vcover = MODELSIM_CFG["tools"].get("vcover", "")
     if not vcover:
-        return json.dumps({"error": "vcover.exe not found"})
+        return j({"error": "vcover.exe not found"})
 
     ucdb = ucdb_file
     if not ucdb:
@@ -2241,7 +2338,7 @@ def generate_coverage_report(
         if ucdbs:
             ucdb = str(sorted(ucdbs, key=lambda x: x.stat().st_mtime, reverse=True)[0])
         else:
-            return json.dumps({"error": "No UCDB file found. Run simulation with -coverage first."})
+            return j({"error": "No UCDB file found. Run simulation with -coverage first."})
 
     out = output_file or str(p / "coverage_report.txt")
 
@@ -2275,13 +2372,13 @@ def generate_coverage_report(
             if m:
                 metrics[key] = float(m.group(1))
 
-    return json.dumps({
+    return j({
         "ucdb": ucdb,
         "report": out,
         "metrics": metrics,
         "rc": result["returncode"],
         "output": result["stdout"][:1500],
-    }, indent=2, ensure_ascii=False)
+    })
 
 
 def main():
