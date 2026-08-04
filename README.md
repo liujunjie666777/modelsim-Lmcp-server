@@ -10,7 +10,7 @@
 
 **modelsim-Lmcp-server** 将本机 ModelSim/QuestaSim 命令行工具暴露为 **57 个 MCP 工具**，覆盖从建库编译、仿真运行、波形分析、覆盖率收集、门级仿真、UVM 到批量自动化的全流程。
 
-与 [QuartusMCP](https://github.com/liujunjie666777/quartus-Lmcp-server) 互补：QuartusMCP 管理工程/编译/下载流程，ModelSimMCP 专注于仿真验证。
+与 [QuartusMCP](https://github.com/L-YvY-L/quartus-Lmcp-server) 互补：QuartusMCP 管理工程/编译/下载流程，ModelSimMCP 专注于仿真验证。
 
 -   **自动发现** — 启动时扫描 C/D/E/F 盘及 WSL 挂载点，自动找到 `modelsim_ase` / `modeltech` 安装
 -   **独立于 Quartus** — 不需要 Quartus 环境，可单独使用 ModelSim SE / QuestaSim
@@ -21,7 +21,7 @@
 ## 安装 / Installation
 
 ```bash
-git clone https://github.com/liujunjie666777/modelsim-Lmcp-server.git
+git clone https://github.com/L-YvY-L/modelsim-Lmcp-server.git
 cd modelsim-Lmcp-server
 pip install -r requirements.txt
 ```
